@@ -1,173 +1,279 @@
 import * as THREE from 'three';
 import { GLSL_FIELD, fieldUniforms } from './field.js';
 import { GLSL_MEADOW } from './meadow.js';
-import { SUN, LIGHT, HAZE, FOG, GRASS_R, WIND_DIR, SKY_TOP, SKY_LOW, SUN_COL } from './config.js';
+import { GLSL_AIR, GLSL_CLOUDS, GLSL_DITHER, GLSL_GUST, skyUniforms } from './air.js';
+import { GRASS_R } from './config.js';
 
-// The ground follows you, and it is a grid, so it has to be re-centred on a
-// multiple of its own spacing — land the vertices anywhere else and every hill
-// is resampled at slightly different points each time it moves, which from the
-// air looks exactly like the whole landscape swimming.
-export const TERRAIN_SPAN = 320;
-export const TERRAIN_SEGS = 128;
-export const TERRAIN_STEP = TERRAIN_SPAN / TERRAIN_SEGS;
+// The ground: fine squares near you, coarser ones further out, each ring twice
+// the size of the one inside it. It reaches four times as far as one even grid
+// did, for fewer triangles.
+//
+// It follows you on multiples of its own largest square, so every vertex always
+// lands on the same world lattice and the hills hold still. Toward the outside
+// of a ring the odd vertices slide onto their even neighbours, so by the time
+// two rings meet they are the same mesh: no cracks, and nothing pops.
+const LEVELS = [
+  { step: 2.5, reach: 80 },
+  { step: 5, reach: 160 },
+  { step: 10, reach: 320 },
+  { step: 20, reach: 640 },
+];
+export const TERRAIN_STEP = 20;
+
+export function terrainGeometry() {
+  const pos = [], lod = [], idx = [];
+  LEVELS.forEach(({ step, reach }, l) => {
+    const inner = l ? LEVELS[l - 1].reach : 0, n = reach / step, at = new Map();
+    // [spacing, where it starts turning into the next ring, where it has]
+    const from = l < LEVELS.length - 1 ? reach * 0.62 : 1e6;
+    const to = l < LEVELS.length - 1 ? reach - 11 : 2e6;
+    const vertex = (i, j) => {
+      const k = (i + n) * 10000 + j + n;
+      if (!at.has(k)) {
+        at.set(k, pos.length / 3);
+        pos.push(i * step, 0, j * step); lod.push(step, from, to);
+      }
+      return at.get(k);
+    };
+    for (let i = -n; i < n; i++) for (let j = -n; j < n; j++) {
+      const x = (i + 0.5) * step, z = (j + 0.5) * step;
+      if (Math.max(Math.abs(x), Math.abs(z)) < inner) continue;
+      const a = vertex(i, j), b = vertex(i, j + 1), c = vertex(i + 1, j), d = vertex(i + 1, j + 1);
+      idx.push(a, b, c, b, d, c);
+    }
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aLod', new THREE.Float32BufferAttribute(lod, 3));
+  g.setIndex(idx);
+  return g;
+}
+
+// What the ground is made of. The grass takes the colour of its roots from
+// turf(), which is why the last blades vanish into the field they stand in.
+export const GLSL_TURF = `
+vec3 turf(vec2 p, float patchy){
+  float broad = texture2D(uNoise, p*0.0031).r;
+  vec3 c = mix(vec3(0.022,0.062,0.010), vec3(0.066,0.118,0.018), broad*0.65 + patchy*0.35);
+  return mix(c, vec3(0.135,0.128,0.036), smoothstep(0.56, 0.95, broad*0.55 + patchy*0.5)*0.8);
+}
+`;
 
 export function createTerrain(meadow) {
-  const geo = new THREE.PlaneGeometry(TERRAIN_SPAN, TERRAIN_SPAN, TERRAIN_SEGS, TERRAIN_SEGS);
-  geo.rotateX(-Math.PI / 2);
-
   const material = new THREE.ShaderMaterial({
-    // uSun / uLight / uHaze / uFog are the live objects out of config.js, so
-    // the hour and the weather reach every material without being passed down.
-    uniforms: Object.assign({
-      uSkyTop: { value: SKY_TOP }, uSkyLow: { value: SKY_LOW }, uSunCol: { value: SUN_COL },
-      uSun: { value: SUN }, uLight: { value: LIGHT },
-      uHaze: { value: HAZE }, uFog: { value: FOG },
-      uCam: { value: new THREE.Vector3() }, uTime: { value: 0 },
-      uWind: { value: WIND_DIR }, uGrassR: { value: GRASS_R }, uAlt: { value: 0 },
-    }, fieldUniforms(), meadow.uniforms),
-    vertexShader: GLSL_FIELD + GLSL_MEADOW + `
-      uniform float uTime;
-      varying vec3 vW; varying vec3 vN; varying vec3 vL;
-      varying float vClearing; varying float vBase; varying float vEdge; varying float vWet;
+    uniforms: skyUniforms(Object.assign({
+      uEye: { value: new THREE.Vector3() },
+      // how far real blades reach, and how high you are above them
+      uBlades: { value: new THREE.Vector2(GRASS_R, 0) },
+    }, fieldUniforms(), meadow.uniforms)),
+    vertexShader: GLSL_AIR + GLSL_FIELD + GLSL_MEADOW + `
+      attribute vec3 aLod;
+      uniform vec3 uEye;
+      varying vec3 vW, vN; varying vec4 vLand, vAir; varying vec3 vPlace;
       void main(){
-        vec3 w = (modelMatrix * vec4(position,1.0)).xyz;
-        w.y = terrainH(w.xz);
-        float e = 1.6;
-        float hx = terrainH(w.xz + vec2(e,0.0)) - terrainH(w.xz - vec2(e,0.0));
-        float hz = terrainH(w.xz + vec2(0.0,e)) - terrainH(w.xz - vec2(0.0,e));
+        vec2 p = (modelMatrix * vec4(position, 1.0)).xz;
+        vec2 away = abs(p - uEye.xz);
+        float k = smoothstep(aLod.y, aLod.z, max(away.x, away.y));
+        p -= fract(p/(2.0*aLod.x) + 0.001) * 2.0*aLod.x * k;
+
+        vec4 f = fieldA(p), b = fieldB(p);
+        float y = heightOf(f, b.a, p);
+        float e = max(1.6, aLod.x*0.7);
+        float hx = terrainH(p + vec2(e,0.0)) - terrainH(p - vec2(e,0.0));
+        float hz = terrainH(p + vec2(0.0,e)) - terrainH(p - vec2(0.0,e));
         vN = normalize(vec3(-hx, 2.0*e, -hz));
-        vec4 f = fieldA(w.xz);
-        vec4 b = fieldB(w.xz);
-        vClearing = flowerClearing(w.xz);
-        vBase = f.x;            // what this region calls sea level
-        vEdge = f.z;            // metres to the edge of the world, negative outside
-        vWet = b.a;
-        vL = b.rgb;
-        vW = w;
-        gl_Position = projectionMatrix * viewMatrix * vec4(w,1.0);
+        vLand = b;
+        // height over this region's own floor, metres to the edge of the world,
+        // and whether a flower has cleared the grass here
+        vPlace = vec3(y - f.x, f.z, flowerClearing(p));
+        // Past the edge the ground falls away under the mist. The collision copy
+        // in field.js does not follow it down: the headwind has you by then.
+        float fall = clamp((-f.z - 22.0)/70.0, 0.0, 1.0);
+        vW = vec3(p.x, y - fall*fall*46.0, p.y);
+        // haze changes slowly enough to work out here and not at every pixel
+        vAir = vec4(airColour(normalize(vW - cameraPosition)), airAmount(vW));
+        gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
       }`,
-    fragmentShader: `
-      uniform vec3 uSun,uLight,uHaze,uCam; uniform vec2 uFog,uWind;
-      uniform float uTime,uGrassR,uAlt;
-      uniform vec3 uSkyTop,uSkyLow,uSunCol;
-      varying vec3 vW; varying vec3 vN; varying vec3 vL;
-      varying float vClearing; varying float vBase; varying float vEdge; varying float vWet;
+    fragmentShader: GLSL_AIR + GLSL_CLOUDS + GLSL_DITHER + GLSL_GUST + GLSL_TURF + `
+      uniform vec2 uBlades;
+      varying vec3 vW, vN; varying vec4 vLand, vAir; varying vec3 vPlace;
 
-      // Value noise off the same sin-hash everything else in the world is
-      // scattered with. It is all in world coordinates, so none of it moves
-      // when the ground grid re-centres underneath you.
-      // The wrap is not for tiling — it keeps sin() off the huge arguments
-      // where a mobile GPU stops hashing and starts inventing its own patterns.
-      float h21(vec2 p){
-        p = mod(p, 512.0);
-        return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453);
+      // Rings where drops land, one to a cell, each on its own clock.
+      vec2 ripples(vec2 p){
+        vec2 i = floor(p), f = fract(p) - 0.5;
+        float h = hash21(i), age = fract(uTime*1.1 + h*7.0);
+        vec2 d = f - (vec2(hash21(i + 3.1), hash21(i + 7.7)) - 0.5)*0.5;
+        float r = max(length(d), 0.01), off = r - age*0.36;
+        return d/r * sin(off*70.0) * smoothstep(0.07, 0.0, abs(off)) * (1.0 - age);
       }
-      float vnoise(vec2 p){
-        vec2 i = floor(p), f = fract(p);
-        f = f*f*(3.0-2.0*f);
-        return mix(mix(h21(i),               h21(i+vec2(1.0,0.0)), f.x),
-                   mix(h21(i+vec2(0.0,1.0)), h21(i+vec2(1.0,1.0)), f.x), f.y);
+
+      vec3 water(vec3 eye, float dist, float shade){
+        float near = 1.0 - smoothstep(20.0, 160.0, dist);
+        vec2 q = vW.xz, blow = uWind*uTime;
+        vec2 a = texture2D(uNoise, q*0.021 - blow*0.013).rg;
+        vec2 b = texture2D(uNoise, q.yx*0.047 + blow.yx*0.019 + 0.3).rg;
+        vec2 c = texture2D(uNoise, q*0.170 - blow*0.060).gr;
+        float gust = gustAt(q);
+        vec2 tilt = (a + b - 1.0)*(0.10 + gust*0.09)*uGust.y + (c - 0.5)*0.11*near;
+        if (uGround.z > 0.02 && dist < 45.0)
+          tilt += (ripples(q*1.7) + ripples(q*2.9 + 5.0))*0.16*uGround.z*(1.0 - dist/45.0);
+        vec3 n = normalize(vec3(tilt.x, 1.0, tilt.y));
+
+        float fres = 0.025 + 0.975*pow(1.0 - max(dot(n, eye), 0.0), 5.0);
+        vec3 r = reflect(-eye, n); r.y = abs(r.y);
+        vec3 sky = skyBase(r);
+        vec4 k = clouds(r);
+        sky = mix(sky, k.rgb, k.a*0.9);
+        // the ranges, upside down
+        vec3 h = rangeHeights(r);
+        float land = 1.0 - smoothstep(-0.006, 0.006, r.y - max(h.x, max(h.y, h.z)));
+        sky = mix(sky, airColour(r)*0.72, land*0.75);
+
+        float deep = smoothstep(0.80, 1.0, vLand.a);
+        vec3 body = mix(vec3(0.050,0.110,0.085), vec3(0.006,0.034,0.046), deep);
+        vec3 col = body*(uKeyCol*max(uKey.y, 0.1)*shade + uAmbSky);
+        col = mix(col, sky, fres);
+
+        // the sun's road, broken up by the waves
+        vec3 hv = normalize(eye + uKey);
+        float s = max(dot(n, hv), 0.0);
+        col += uKeyCol*shade*(pow(s, 380.0)*7.0*near + pow(s, 70.0)*0.55);
+        // a line of foam where it meets the ground
+        float lap = sin(uTime*0.9 + a.x*9.0)*0.05;
+        float foam = smoothstep(0.985 + lap*0.2, 0.86 + lap, vLand.a);
+        col += (uKeyCol*0.30*shade + uAmbSky)*foam*smoothstep(0.50, 0.85, c.x + a.y*0.3)*0.26;
+        return col;
       }
 
       void main(){
-        vec3 n = normalize(vN);
-        float dxz = length(vW.xz - uCam.xz);
-        vec3 lw = vL / max(vL.x+vL.y+vL.z, 1e-3);
+        vec3 toEye = cameraPosition - vW;
+        float dist = length(toEye); vec3 eye = toEye/dist;
+        float haze = clamp(vAir.a, 0.0, 1.0);
+        // past the last of the ground there is only a sea of mist
+        float lost = 1.0 - smoothstep(-34.0, 3.0, vPlace.y);
+        vec3 c = vec3(0.0);
 
-        /* ---- grass, from far enough away to be a surface rather than blades ----
-           A hillside of grass in wind is not blades, it is bands. A gust lays a
-           strip of it over; the laid strip shows you its pale tips and its own
-           shading, and travels downwind. Two scales of that, at their own
-           speeds, over a standing pattern of clumps. Same wind and same drift
-           as the sway in grass.js, so the two agree where they meet. */
-        float along  = dot(vW.xz, uWind);
-        float across = dot(vW.xz, vec2(-uWind.y, uWind.x));
-        float sharp = 1.0 - smoothstep(30.0, 90.0, dxz);   // the fine octave aliases first
-        float wave = sin(along*0.14-uTime*0.85+sin(across*0.10)*0.65)*0.38
-                   + (vnoise(vec2(along*0.260 - uTime*1.10, across*0.160)) - 0.5)*0.5*sharp;
-        float clump = (vnoise(vW.xz*0.55) - 0.5)
-                    + (vnoise(vW.xz*1.90) - 0.5)*0.5*sharp;
+        if (max(haze, lost) < 0.995) {
+          vec3 n = normalize(vN);
+          vec3 lw = vLand.rgb / max(vLand.r + vLand.g + vLand.b, 1e-3);
+          float near = 1.0 - smoothstep(15.0, 110.0, dist);
+          float dry = 1.0 - clamp(vLand.a*2.0, 0.0, 1.0);
+          vec4 grain = near > 0.0 ? texture2D(uNoise, vW.xz*0.061) : vec4(0.5);
 
-        // Where real blades still stand they are doing this themselves, so the
-        // painted version keeps out of their way and comes up as they go — with
-        // distance, and with height once they have lain down altogether.
-        float grassy = (lw.x + lw.z*0.30) * (1.0 - clamp(vWet*2.0, 0.0, 1.0));
-        float blades = (1.0 - smoothstep(uGrassR*0.45, uGrassR, dxz))
-                     * (1.0 - smoothstep(14.0, 38.0, uAlt));
-        float show = grassy * mix(1.0, 0.40, blades);
+          float shade = cloudShade(vW.xz);
+          if (uShadowP.z > 0.01 && dist < 150.0)
+            shade *= shadowSoft(vW + n*0.28);
 
-        // laid grass catches the light off a different face: tilt with the band
-        n = normalize(n + vec3(uWind.x, 0.0, uWind.y) * wave * show * 0.45);
+          if (vLand.a < 0.87) {
+            /* ---- grass, far enough off to be a surface rather than blades ----
+               Where real blades stand they do this themselves, so the painted
+               version comes up as they go: with distance, and with height. */
+            float blades = (1.0 - smoothstep(uBlades.x*0.45, uBlades.x, dist))
+                         * (1.0 - smoothstep(14.0, 34.0, uBlades.y));
+            float grassy = (lw.x + lw.z*0.15)*dry;
+            float gust = gustAt(vW.xz)*uGust.y;
+            float show = grassy*mix(1.0, 0.25, blades);
+            float rise = smoothstep(2.0, 11.0, vPlace.x);
 
-        float lam = max(dot(n, uSun), 0.0)*0.7 + 0.42;
-        float m = sin(vW.x*0.061+0.4)*cos(vW.z*0.053+1.2)*0.5+0.5;
-        // height above this region's own floor, not above the world's
-        float rise = smoothstep(3.0, 11.0, vW.y - vBase);
+            vec3 field = turf(vW.xz, texture2D(uNoise, vW.xz*0.0173 + 0.4).g);
+            field = mix(field, vec3(0.120,0.135,0.035), rise*0.45);
+            // under standing blades you are looking down between them
+            field *= mix(1.35 + (grain.g - 0.5)*0.8*near, 0.31, blades*(1.0 - vPlace.z*0.25));
 
-        vec3 meadow = mix(vec3(0.105,0.22,0.065), vec3(0.28,0.39,0.105), m);
-        meadow = mix(meadow, vec3(0.40,0.46,0.19), rise*0.55);
+            float along = dot(vW.xz, uWind), across = dot(vW.xz, vec2(-uWind.y, uWind.x));
+            float ripple = 0.0;
+            vec3 sand = vec3(0.0), ice = vec3(0.0);
+            // Most ground is only one thing, so only pay for what is here.
+            if (lw.y > 0.004) {
+              /* ---- sand: ripples close to, long pale crests further off ---- */
+              float swell = texture2D(uNoise, vW.xz*0.006).r;
+              sand = mix(vec3(0.46,0.285,0.130), vec3(0.70,0.50,0.275), rise*0.55 + swell*0.45);
+              float rip = along*5.2 + (grain.r + swell*3.0)*9.0;
+              ripple = cos(rip)*(1.0 - smoothstep(6.0, 42.0, dist));
+              // grains lifted off the surface and carried low across it
+              float blown = texture2D(uNoise, vec2(along*0.010 - uGust.x*0.030, across*0.085)).g;
+              sand += vec3(0.20,0.15,0.09)*smoothstep(0.60, 0.95, blown)*uGust.y*(0.35 + rise*0.65);
+            }
+            if (lw.z > 0.004) {
+              /* ---- snow: wind-packed, with old ice showing where it is scoured ---- */
+              float scour = smoothstep(0.52, 0.80, texture2D(uNoise, vec2(along*0.006, across*0.017)).g);
+              ice = mix(vec3(0.66,0.73,0.82), vec3(0.40,0.55,0.68), scour*0.55*(1.0 - rise*0.6));
+            }
 
-        float rip = sin(vW.x*0.196 + vW.z*0.121 + m*3.0)*0.5+0.5;
-        vec3 dune = mix(vec3(0.70,0.56,0.35), vec3(0.93,0.84,0.61), rip*0.5 + rise*0.5);
+            vec3 base = field*lw.x + sand*lw.y + ice*lw.z;
+            // what has fallen today lies on all of it, thickest on the flat
+            float lying = uGround.y*smoothstep(0.55, 0.92, n.y + (grain.r - 0.5)*0.35)*(1.0 - lw.z)*dry;
+            base = mix(base, vec3(0.70,0.76,0.84), lying*0.88);
+            float snowy = clamp(lw.z + lying, 0.0, 1.0);
+            base *= 1.0 - 0.45*blades*lying;
+            // and rain darkens it, everything but the snow
+            float wet = uGround.x*(1.0 - snowy);
+            base *= 1.0 - wet*mix(0.28, 0.45, lw.y);
+            // the bank: bare damp earth, darker toward the water
+            float bank = smoothstep(0.12, 0.42, vLand.a)*(1.0 - snowy);
+            base = mix(base, vec3(0.105,0.080,0.048)*(0.7 + grain.g*0.6)*(1.25 - vLand.a), bank*(1.0 - lw.y*0.6));
 
-        vec3 tundra = mix(vec3(0.62,0.69,0.77), vec3(0.96,0.98,1.00), m*0.35 + rise*0.65);
+            // bend the surface with what is on it
+            n = normalize(n + vec3(uWind.x, 0.0, uWind.y)*(ripple*0.20*lw.y - gust*show*0.30)
+                            + vec3(grain.r - 0.5, 0.0, grain.g - 0.5)*near*(0.35*lw.x + 0.16*lw.z));
+            float lam = dot(n, uKey);
+            // grass and snow both let light through, so neither goes dark at once
+            float wrap = max(mix(lam, lam*0.72 + 0.28, clamp(grassy + snowy*0.6, 0.0, 1.0)), 0.0);
+            c = base*(uKeyCol*wrap*shade + ambient(n));
 
-        meadow = mix(meadow, vec3(0.20,0.30,0.085),vClearing*0.45);
-        vec3 base = meadow*lw.x + dune*lw.y + tundra*lw.z;
+            // a gust lays a strip of field over and it flashes its pale side
+            float back = pow(max(dot(-eye, uKey), 0.0), 3.0);
+            c += field*(uKeyCol*shade*(0.55 + back*1.6) + uAmbSky*0.4)*gust*show*lw.x*0.95;
 
-        // clumps break the flat wash; the laid strips go pale and a little warm
-        base *= 1.0 + clump * show * 0.26;
-        // meadow tips are warm; frozen sedge on the tundra has no warmth in it
-        vec3 pale = mix(vec3(1.10,1.10,1.10), vec3(1.16,1.12,0.86), lw.x);
-        base = mix(base, base*pale, max(wave, 0.0) * show * 0.65);
-        base *= 1.0 - max(-wave, 0.0) * show * 0.30;
-
-        // ice throws the light back, sand is very nearly matte
-        float glint = pow(max(dot(n, uSun), 0.0), 9.0) * lw.z * 0.55;
-        vec3 c = base*lam + vec3(0.85,0.92,1.0)*glint;
-
-        c *= uLight;
-        // Analytic ripple normals stay smooth between terrain vertices. Fade
-        // fine ripples with distance to avoid headset shimmer. The lake's
-        // geometry stays level, matching the surface used by flight collision.
-        if (vWet > 0.001) {
-          vec3 eye = normalize(cameraPosition - vW);
-          float detail = 1.0-smoothstep(12.0,65.0,dxz);
-          float wa = along*0.58-uTime*0.85+sin(across*0.19)*0.65;
-          float wb = across*0.81+along*0.24-uTime*0.63;
-          float fine = sin(along*2.4+across*1.7-uTime*1.7)*0.025*detail;
-          vec2 tilt = uWind*(cos(wa)*0.065+fine)
-                    + vec2(-uWind.y,uWind.x)*cos(wb)*0.045;
-          vec3 wn = normalize(vec3(tilt.x,1.0,tilt.y));
-          vec3 reflected = reflect(-eye,wn);
-          float fres = 0.08+0.92*pow(1.0-max(dot(wn,eye),0.0),4.0);
-          vec3 reflection = mix(uSkyLow,uSkyTop,smoothstep(0.0,0.8,reflected.y));
-          vec2 cloudUV = reflected.xz/max(reflected.y+0.18,0.12)*2.6
-                       + vec2(uTime*0.007,uTime*0.003);
-          float clouds = vnoise(cloudUV)*0.65+vnoise(cloudUV*2.03+17.0)*0.35;
-          float cloudMask = smoothstep(0.52,0.72,clouds)*smoothstep(0.02,0.2,reflected.y);
-          reflection = mix(reflection,uSkyLow*0.78+uSunCol*uLight*0.22,cloudMask*0.5);
-          reflection = mix(reflection,uHaze,0.20);
-          float shore = 1.0-smoothstep(0.35,0.95,vWet);
-          vec3 water = mix(vec3(0.035,0.17,0.20),vec3(0.15,0.39,0.34),shore);
-          water *= 0.92+sin(wa+sin(wb))*0.08;
-          vec3 wc = mix(water*uLight,reflection,fres*0.80);
-          vec3 h = normalize(eye+uSun);
-          float spec = pow(max(dot(wn,h),0.0),mix(65.0,160.0,detail));
-          wc += uSunCol*uLight*spec*0.85;
-          float lace = smoothstep(0.72,0.96,sin(along*1.8+sin(across*1.3)-uTime*0.8));
-          wc += vec3(0.24,0.31,0.27)*uLight*shore*lace*0.18;
-          c = mix(c,wc,clamp(vWet,0.0,1.0));
+            // sparkle: single crystals catching the light as you pass
+            if (dist < 60.0 && lw.x < 0.98) {
+              float s = texture2D(uNoise, vW.xz*0.13 + eye.xz*0.02).a;
+              c += uKeyCol*shade*step(0.992, s)*(1.0 - dist/60.0)*(snowy*0.9 + lw.y*0.25);
+            }
+            // wet ground takes the sky at a grazing angle
+            if (wet > 0.01) {
+              float sheen = pow(1.0 - max(dot(n, eye), 0.0), 4.0);
+              c = mix(c, airColour(reflect(-eye, n)), sheen*wet*0.30*(1.0 - blades));
+            }
+          }
+          if (vLand.a > 0.76)
+            c = mix(c, water(eye, dist, shade), smoothstep(0.78, 0.86, vLand.a));
         }
 
-        c = mix(c, uHaze, smoothstep(uFog.x, uFog.y, dxz));
-        // past the last of the ground the world simply gives out into haze
-        c = mix(c, uHaze, (1.0 - smoothstep(-34.0, 4.0, vEdge)) * 0.92);
-        gl_FragColor = vec4(c,1.0);
+        vec3 air = vAir.rgb;
+        // billows on the mist sea, lit like cloud because that is what it is
+        vec3 sea = air;
+        if (lost > 0.0) {
+          vec2 q = vW.xz*0.0042 - uWind*uTime*0.0011;
+          float b = texture2D(uNoise, q).r, b2 = texture2D(uNoise, q + uKey.xz*0.03).r;
+          float lit = clamp(0.5 + (b - b2)*4.0 + (b - 0.5)*0.9, 0.0, 1.0);
+          sea = mix(air, mix(mix(uCloudDark, air, 0.35), uCloudLit, lit), 0.75*(1.0 - 0.8*haze*haze*haze*haze));
+        }
+        c = mix(c, air, haze);
+        c = mix(c, sea, lost*(0.93 + 0.07*lost));
+        gl_FragColor = vec4(dither(grade(c)), 1.0);
       }`,
   });
 
-  const mesh = new THREE.Mesh(geo, material);
+  const mesh = new THREE.Mesh(terrainGeometry(), material);
   mesh.frustumCulled = false;
+  mesh.renderOrder = 10;       // after everything that stands on it
   return { mesh, material };
+}
+
+// The same ground, plainly, for the sun to draw its shadow map with.
+export function terrainShadow() {
+  const geo = new THREE.PlaneGeometry(240, 240, 96, 96);
+  geo.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({
+    side: THREE.DoubleSide, colorWrite: false, uniforms: fieldUniforms(),
+    vertexShader: GLSL_FIELD + `
+      void main(){
+        vec2 p = (modelMatrix * vec4(position, 1.0)).xz;
+        gl_Position = projectionMatrix * viewMatrix * vec4(p.x, terrainH(p), p.y, 1.0);
+      }`,
+    fragmentShader: 'void main(){ gl_FragColor = vec4(1.0); }',
+  }));
+  mesh.frustumCulled = false;
+  return mesh;
 }

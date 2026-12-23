@@ -9,7 +9,8 @@
 // It is a DOM overlay, which means it is not there inside a headset session —
 // nothing in the DOM is.
 
-import { LAND_MAP, WATER_MAP, VIEW } from './config.js';
+import { LAND_MAP, WATER_MAP } from './config.js';
+import { AIR } from './air.js';
 import { regionAt } from './regions.js';
 
 const LONG = 240;        // css px on the map's long side
@@ -136,7 +137,7 @@ export function createMinimap(world) {
 
     // how far you can see from here
     ctx.beginPath();
-    ctx.arc(mx, mz, VIEW * scale, 0, Math.PI * 2);
+    ctx.arc(mx, mz, 0.55 / AIR.uHaze.value.x * scale, 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(255,255,255,0.22)';
     ctx.lineWidth = 1;
     ctx.stroke();

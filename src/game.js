@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { terrainH, fieldAt, heightOf, hash2 } from './field.js';
-import { GRASS_MAX, QUALITY, PET_FULL, MAX_DOWN, SINK, DEG } from './config.js';
+import { QUALITY, DESKTOP, SHADOW_SIZE, WIND_DIR, PET_FULL, MAX_DOWN, SINK, DEG } from './config.js';
 import { settings } from './settings.js';
 import { Turner, approach } from './turning.js';
 import { createBoundary, turnRate, pushSpeed, wrapAngle } from './boundary.js';
 import { createSky } from './sky.js';
 import { createPropWind } from './propwind.js';
-import { createTerrain, TERRAIN_STEP } from './terrain.js';
+import { createTerrain, terrainShadow, TERRAIN_STEP } from './terrain.js';
 import { createGrass } from './grass.js';
 import { createMeadow } from './meadow.js';
 import { createFlowers } from './flowers.js';
@@ -16,25 +16,27 @@ import { createVrHud } from './vrhud.js';
 import { createMinimap } from './minimap.js';
 import { createProps } from './props.js';
 import { createWeather } from './weather.js';
-import { applyConditions, applyHaze, primeHaze } from './daylight.js';
-import { chime, updateWind, setWeatherSound } from './audio.js';
+import { createShadow } from './shadow.js';
+import { createDaylight } from './daylight.js';
+import { chime, updateWind, updateWeatherSound, thunder } from './audio.js';
 import { readXRInput } from './xrinput.js';
 
 function forceOf(n) { return Math.min(1, n / PET_FULL); }
 function maxUp(f) { return (2 + f * 36) * DEG; }
 
 export function createGame({ renderer, scene, camera, rig, input, hud, world, conditions }) {
-  // The hour and the weather are fixed for the life of a map — everything they
-  // touch is written into the shared uniforms once, here.
-  applyConditions(conditions);
-  primeHaze(conditions);
-  setWeatherSound(conditions.kind, conditions.fall);
+  // The hour and the weather live in uniforms every material shares, so this is
+  // the only thing that has to be told when either changes.
+  const daylight = createDaylight(conditions);
 
-  const sky = createSky(conditions);
+  const sky = createSky();
   scene.add(sky.mesh);
   const meadow = createMeadow();
   const terrain = createTerrain(meadow);
   scene.add(terrain.mesh);
+  const shadow = createShadow(renderer, SHADOW_SIZE);
+  const groundShadow = terrainShadow();
+  shadow.scene.add(groundShadow);
   const grass = createGrass(meadow);
   scene.add(grass.mesh);
   const flowers = createFlowers(scene, meadow, world.home);
@@ -46,9 +48,8 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
   const propWind = createPropWind();
   const propFlow = { turn: 0, amount: 0, x: 0, z: 0 };
   const minimap = createMinimap(world);
-  const props = createProps(scene, world);
+  const props = createProps(scene, world, shadow.scene);
   const weather = createWeather(scene);
-  weather.set(conditions);
 
   const player = {
     pos: new THREE.Vector3(world.home.x, 0, world.home.z),
@@ -68,18 +69,19 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
   const fwd = new THREE.Vector3();
   const vel = new THREE.Vector3();
   const headOff = new THREE.Vector3();
+  const frustum = new THREE.Frustum(), clip = new THREE.Matrix4();
   const yawE = new THREE.Euler(0, 0, 0, 'YXZ');
   const edge = { push: 0, beyond: 0, ix: 0, iz: 0 };
 
   /* ------------------------------ presentation ---------------------------- */
   let foveationPending = false;
+  const held = { time: false, weather: false };   // so a press counts once
 
   function applyQuality() {
-    const q = QUALITY[settings.quality] || QUALITY.medium;
-    const inXR = renderer.xr.isPresenting;
-    grass.setDensity(inXR ? q.grass : GRASS_MAX);
-    props.setBudget(inXR ? q.props : 1.0);
-    weather.setCap(inXR ? q.drops : 1e9);
+    const q = renderer.xr.isPresenting ? QUALITY[settings.quality] || QUALITY.medium : DESKTOP;
+    grass.setDensity(q.grass);
+    props.setBudget(q.props, q.far);
+    weather.setShare(q.drops, q.motes);
     foveationPending = true;
   }
 
@@ -112,8 +114,8 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
 
   function onSessionEnd() {
     turner.reset();
+    applyQuality();
     foveationPending = false;
-    grass.setDensity(GRASS_MAX);
   }
 
   /* -------------------------------- placement ----------------------------- */
@@ -132,6 +134,24 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
       rig.position.copy(player.pos);
     }
     rig.updateMatrixWorld(true);
+  }
+
+  /* ------------------------------- what is seen --------------------------- */
+  // Everything that depends on where you are looking: which grass, trees and
+  // rocks are in front of you, and whether the shadows need drawing again.
+  function look(altitude) {
+    let eye = camera;
+    if (renderer.xr.isPresenting) {
+      eye = renderer.xr.getCamera(camera);       // spans both eyes
+    }
+    clip.copy(eye.matrixWorld).invert().premultiply(eye.projectionMatrix);
+    frustum.setFromProjectionMatrix(clip);
+    grass.cull(camPos, frustum, altitude);
+    props.cull(frustum);
+
+    if (props.takeMoved()) shadow.invalidate();
+    groundShadow.position.set(Math.round(camPos.x / 2.5) * 2.5, 0, Math.round(camPos.z / 2.5) * 2.5);
+    shadow.update(camPos, daylight.shadows);
   }
 
   /* ---------------------------------- loop -------------------------------- */
@@ -166,6 +186,9 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
       const xi = readXRInput(renderer.xr.getSession());
       rigYaw += turner.update(dt, xi.turn) + turnBack;
       player.boost = Math.max(0, xi.boost);
+      if (xi.time && !held.time) api.onSkyButton('time');
+      if (xi.weather && !held.weather) api.onSkyButton('weather');
+      held.time = xi.time; held.weather = xi.weather;
     } else {
       const look = input.takeMouseLook();
       player.yaw += turner.update(dt, input.turn()) + look.yaw + turnBack;
@@ -229,7 +252,9 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
     // is — and the sample it returns is only good until the next call.
     const f = fieldAt(player.pos.x, player.pos.z);
     const gh = heightOf(f, player.pos.x, player.pos.z);
-    applyHaze(conditions, f[4], f[5], f[6], f[7], 1 - Math.exp(-dt * 0.7));
+    daylight.update(dt, f);
+    daylight.drift(dt, elapsed);
+    if (daylight.struck) thunder(daylight.struck);
 
     if (player.pos.y < gh + 0.55) player.pos.y = gh + 0.55;
     if (player.pos.y > gh + 90) player.pos.y = gh + 90;
@@ -246,32 +271,27 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
     player.petals += flying.update(dt, camPos, elapsed);
 
     /* ---- follow-the-player geometry ---- */
-    // On a whole number of grid squares, so the vertices always land on the
-    // same world lattice and the hills hold still. The grass needs no such
-    // thing any more: its blades are pinned to the world by the shader.
+    // On a whole number of its largest squares, so the vertices always land on
+    // the same world lattice and the hills hold still.
     terrain.mesh.position.set(Math.round(camPos.x / TERRAIN_STEP) * TERRAIN_STEP, 0,
                               Math.round(camPos.z / TERRAIN_STEP) * TERRAIN_STEP);
     sky.mesh.position.copy(camPos);
 
     /* ---- uniforms ---- */
-    grass.material.uniforms.uCam.value.copy(camPos);
-    grass.material.uniforms.uVel.value.copy(vel);
-    grass.material.uniforms.uTime.value = elapsed;
-    grass.material.uniforms.uForce.value = player.force;
-    terrain.material.uniforms.uCam.value.copy(camPos);
-    terrain.material.uniforms.uTime.value = elapsed;
+    grass.update(camPos, vel, player.force);
+    terrain.material.uniforms.uEye.value.copy(camPos);
     // how high the wind is above its own ground — the ground shades itself as
     // grass once the blades below have given out
-    terrain.material.uniforms.uAlt.value = camPos.y - gh;
-    sky.set(conditions.time.stars, conditions.time.moon,
-      conditions.time.glow, conditions.time.glowAmt, elapsed);
-    flowers.setUniforms(camPos, elapsed);
+    terrain.material.uniforms.uBlades.value.y = camPos.y - gh;
+    flowers.setUniforms(camPos);
     props.update(camPos, player.pos, elapsed, player.force);
-    weather.update(camPos, elapsed);
+    weather.update(dt, camPos, vel, daylight.weather, WIND_DIR, daylight.night);
+    look(camPos.y - gh);
     carried.update(camPos, fwd, elapsed, player.speed, player.petals);
 
     /* ---- sound + hud ---- */
     updateWind(dt, player.speed, player.boost);
+    updateWeatherSound(dt, daylight.weather, daylight.night);
     if (inXR) {
       // The DOM hud does not exist inside the headset, so the count goes into
       // the world instead. hy/horiz are the head's own facing, taken before the
@@ -285,21 +305,28 @@ export function createGame({ renderer, scene, camera, rig, input, hud, world, co
     minimap.update(dt, player.pos.x, player.pos.z, hy, edge.push, inXR);
   }
 
+  // Behind the title screen: you are not moving, but the world is, and changing
+  // the hour or the weather shows there straight away.
+  const still = new THREE.Vector3();
   function idle(dt) {
     elapsed += dt;
-    grass.material.uniforms.uTime.value = elapsed;
-    terrain.material.uniforms.uTime.value = elapsed;   // the far hills keep moving too
-    flowers.setTime(elapsed);
-    sky.set(conditions.time.stars, conditions.time.moon,
-      conditions.time.glow, conditions.time.glowAmt, elapsed);
+    daylight.update(dt);
+    daylight.drift(dt, elapsed);
+    weather.update(dt, camPos, still, daylight.weather, WIND_DIR, daylight.night);
+    look(camPos.y - terrainH(camPos.x, camPos.z));
   }
+
+  const api = {
+    update, idle, begin, applyQuality, onSessionStart, onSessionEnd, player,
+    vrHud, minimap, props, grass, weather, daylight, shadow, isStarted: () => started,
+    onSkyButton() {},             // main.js knows what to step through
+  };
 
   // place the rig and fill the uniforms before the first frame
   camera.rotation.order = 'YXZ';
+  applyQuality();
+  daylight.update(1, fieldAt(player.pos.x, player.pos.z));
   update(0.0001);
 
-  return {
-    update, idle, begin, applyQuality, onSessionStart, onSessionEnd, player,
-    vrHud, minimap, props, weather, conditions, isStarted: () => started,
-  };
+  return api;
 }

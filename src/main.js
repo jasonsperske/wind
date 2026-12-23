@@ -1,12 +1,12 @@
 import * as THREE from 'three';
-import { HAZE, QUALITY } from './config.js';
+import { QUALITY } from './config.js';
 import { settings, setSetting } from './settings.js';
 import { createHud } from './hud.js';
 import { createInput } from './input.js';
 import { createGame } from './game.js';
 import { loadWorld } from './regions.js';
 import { loadMapList, pickMap, mapUrl } from './maps.js';
-import { conditions, TIMES, WEATHERS } from './daylight.js';
+import { conditions, TIMES, WEATHERS, CYCLE } from './daylight.js';
 import { setField } from './field.js';
 import { startAudio } from './audio.js';
 
@@ -34,14 +34,14 @@ const sky = conditions(
 
 /* ------------------------------ renderer -------------------------------- */
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const sharpest = Math.min(window.devicePixelRatio, 2);
+renderer.setPixelRatio(sharpest);
 renderer.setSize(innerWidth, innerHeight);
-renderer.setClearColor(HAZE);
 renderer.xr.enabled = true;
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, 900);
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.1, 1000);
 camera.rotation.order = 'YXZ';
 const rig = new THREE.Group();
 rig.add(camera);
@@ -54,7 +54,7 @@ const game = createGame({ renderer, scene, camera, rig, input, hud, world, condi
 if (new URLSearchParams(location.search).has('debug')) {
   window.wind = {
     renderer, scene, camera, rig, game, settings, world, sky,
-    mapList, mapEntry, minimap: game.minimap,
+    mapList, mapEntry, minimap: game.minimap, daylight: game.daylight,
   };
 }
 
@@ -96,6 +96,8 @@ vrBtn.addEventListener('click', () => {
 // Picking a map rebakes the field, rebuilds every material and moves you — far
 // simpler, and far harder to get subtly wrong, to start the page again. The
 // choice is in localStorage by then, so the reload lands where you asked.
+//
+// The hour and the weather are only numbers in uniforms, so those just change.
 (function wireWorld() {
   const mapPick = document.getElementById('mapPick');
   const timePick = document.getElementById('timePick');
@@ -116,10 +118,12 @@ vrBtn.addEventListener('click', () => {
   fill(mapPick, mapList.maps.map((m) => [m.id, m.name || m.id]), mapEntry.id);
   fill(timePick, [
     ['', 'As the map says'],
+    [CYCLE, 'Let the hours run on'],
     ...Object.entries(TIMES).map(([k, t]) => [k, t.label]),
   ], settings.time || '');
   fill(weatherPick, [
     ['', 'As the map says'],
+    [CYCLE, 'Let it change'],
     ...Object.entries(WEATHERS).map(([k, w]) => [k, w.label]),
   ], settings.weather || '');
 
@@ -132,8 +136,33 @@ vrBtn.addEventListener('click', () => {
   }
 
   mapPick.addEventListener('change', () => reloadWith('map', mapPick.value));
-  timePick.addEventListener('change', () => reloadWith('time', timePick.value));
-  weatherPick.addEventListener('change', () => reloadWith('weather', weatherPick.value));
+
+  function setTime(value) {
+    setSetting('time', value);
+    timePick.value = value;
+    game.daylight.setTime(value || world.time);
+    hud.say(game.daylight.describe());
+  }
+  function setWeather(value) {
+    setSetting('weather', value);
+    weatherPick.value = value;
+    if (value) game.daylight.setWeather(value);
+    else game.daylight.setWeather(world.weather, world.weatherAmount);
+    hud.say(game.daylight.describe());
+  }
+  timePick.addEventListener('change', () => setTime(timePick.value));
+  weatherPick.addEventListener('change', () => setWeather(weatherPick.value));
+
+  // T and R, or A/X and B/Y in the headset, step through them in flight.
+  const after = (list, now) => list[(list.indexOf(now) + 1) % list.length];
+  const nextTime = () => setTime(after([...Object.keys(TIMES), CYCLE], game.daylight.time));
+  const nextWeather = () => setWeather(after([...Object.keys(WEATHERS), CYCLE], game.daylight.kind));
+  addEventListener('keydown', (e) => {
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('select, input')) return;
+    if (e.code === 'KeyT') nextTime();
+    if (e.code === 'KeyR') nextWeather();
+  });
+  game.onSkyButton = (which) => (which === 'time' ? nextTime() : nextWeather());
 })();
 
 /* ------------------------------- settings ------------------------------- */
@@ -177,8 +206,25 @@ document.getElementById('start').addEventListener('click', () => {
   game.begin();
 });
 
+// On a flat screen, if frames keep arriving late, draw fewer pixels. It only
+// steps down, one notch at a time, so the picture never hunts back and forth.
+// The headset has its own scale, picked before the session starts.
+let sharpness = 1, late = 0, watched = 0;
+function keepUp(raw) {
+  if (renderer.xr.isPresenting || document.hidden || raw > 0.25) return;
+  watched++;
+  if (raw > 1 / 48) late++;
+  if (watched < 90) return;
+  if (late > 45 && sharpness > 0.55) {
+    sharpness = Math.max(0.55, sharpness - 0.15);
+    renderer.setPixelRatio(sharpest * sharpness);
+  }
+  watched = late = 0;
+}
+
 renderer.setAnimationLoop(() => {
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const raw = clock.getDelta(), dt = Math.min(raw, 0.05);
+  keepUp(raw);
   if (game.isStarted() || renderer.xr.isPresenting) game.update(dt);
   else game.idle(dt);
   renderer.render(scene, camera);

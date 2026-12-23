@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/serve.js",
+    "test": "node --experimental-loader ./tests/three-loader.mjs --test tests/*.test.js",
     "quest": "node scripts/quest.js",
     "quest:open": "node scripts/quest.js --open",
     "forward": "adb reverse tcp:8080 tcp:8080",

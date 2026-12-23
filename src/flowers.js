@@ -1,7 +1,16 @@
 import * as THREE from 'three';
 import { GLSL_HSV } from './field.js';
 import { flowerLayout } from './flower-layout.js';
-import { HAZE, FOG, LIGHT, SUN, CELL, FMAX, PET_PER } from './config.js';
+import { GLSL_AIR, airUniforms } from './air.js';
+import { CELL, RING, FMAX, PET_PER } from './config.js';
+
+// Flowers are kept within a circle around you, and the view is far longer than
+// that, so they grow up out of the grass at its rim rather than appearing.
+const GLSL_APPEAR = `
+float appear(vec3 base, vec3 eye){
+  return 1.0 - smoothstep(${(CELL * RING * 0.74).toFixed(1)}, ${(CELL * RING * 0.95).toFixed(1)}, length(base.xz - eye.xz));
+}
+`;
 
 export function petalGeometry() {
   // A cupped teardrop with a raised centre vein. The shared shape also
@@ -51,15 +60,11 @@ function buildHeads() {
 
   const material = new THREE.ShaderMaterial({
     side: THREE.DoubleSide,
-    uniforms: {
-      uTime: { value: 0 }, uCam: { value: new THREE.Vector3() },
-      uHaze: { value: HAZE }, uFog: { value: FOG },
-      uLight: { value: LIGHT }, uSun: { value: SUN },
-    },
-    vertexShader: GLSL_HSV + `
+    uniforms: airUniforms({ uCam: { value: new THREE.Vector3() } }),
+    vertexShader: GLSL_AIR + GLSL_HSV + GLSL_APPEAR + `
       attribute vec3 aBase; attribute float aSpin, aBloom, aHue;
-      uniform float uTime; uniform vec3 uCam; uniform vec2 uFog;
-      varying vec3 vCol; varying float vFog; varying vec2 vUv; varying float vBud;
+      uniform vec3 uCam;
+      varying vec3 vCol, vLight, vAir; varying float vFog; varying vec2 vUv; varying float vBud;
       void main(){
         float b = aBloom;
         float len = 0.25 + b*0.23;
@@ -71,26 +76,37 @@ function buildHeads() {
         p = vec3(p.x, p.y*cp - p.z*sp, p.y*sp + p.z*cp);
         float cy = cos(aSpin), sy = sin(aSpin);
         p = vec3(p.x*cy - p.z*sy, p.y, p.x*sy + p.z*cy);
-        vec3 w = aBase + p;
+        float here = appear(aBase, uCam);
+        vec3 w = aBase + p*here;
+        w.y -= 0.72*(1.0 - here);
         w.x += sin(uTime*1.5 + aBase.x*0.2 + aBase.z*0.15)*0.035;
         vUv = uv; vBud = 1.0-b;
-        vec3 bud  = vec3(0.96,0.83,0.49);
-        vec3 open = mix(hue2rgb(aHue), vec3(1.0), 0.30);
-        vCol = mix(bud, open, b) * (0.72 + 0.42*position.y);
-        vCol += vec3(0.25,0.22,0.10) * (1.0-b) * 0.5;   // buds catch the light
-        vFog = smoothstep(uFog.x, uFog.y, length(w.xz - uCam.xz));
+        vec3 bud  = vec3(0.86,0.52,0.13);
+        vec3 open = pow(mix(hue2rgb(aHue), vec3(1.0), 0.22), vec3(2.0));
+        vCol = mix(bud, open, b) * (0.55 + 0.55*position.y);
+        // Thin enough to glow with the light behind them, and after dark they
+        // keep a little of their own, so there is always something to fly to.
+        vec3 view = normalize(cameraPosition - w);
+        float shade = cloudShade(aBase.xz)*shadowTap(aBase + uKey*0.3);
+        float back = pow(max(dot(-view, uKey), 0.0), 3.0);
+        vLight = (softLight()*mix(0.55, 1.0, shade) + uKeyCol*shade*(0.15 + back*0.6))*0.62;
+        float gloom = 1.0 - smoothstep(0.10, 0.75, dot(vLight, vec3(0.3, 0.6, 0.1)));
+        float pulse = 0.75 + 0.25*sin(uTime*1.7 + aBase.x + aBase.z);
+        vLight += vec3(1.0, 0.92, 0.80)*gloom*(0.10 + 0.75*(1.0 - b)*pulse);
+        vFog = airAmount(w)*(1.0 - 0.35*(1.0 - b));
+        vAir = airColour(-view);
         gl_Position = projectionMatrix * viewMatrix * vec4(w,1.0);
       }`,
-    fragmentShader: `
-      uniform vec3 uHaze,uLight; varying vec3 vCol; varying float vFog; varying vec2 vUv; varying float vBud;
+    fragmentShader: GLSL_AIR + `
+      varying vec3 vCol, vLight, vAir; varying float vFog; varying vec2 vUv; varying float vBud;
       void main(){
         // A pale edge and a warm throat describe the cup without a bloom pass.
         float edge = pow(abs(vUv.x*2.0-1.0),2.0);
         vec3 c = vCol * (0.88 + edge*0.12);
-        c = mix(vec3(0.83,0.52,0.10), c, smoothstep(0.02,0.32,vUv.y));
-        c *= uLight;
-        c += vec3(0.16,0.105,0.028)*vBud*smoothstep(0.25,0.95,vUv.y);
-        gl_FragColor = vec4(mix(c, uHaze, vFog), 1.0);
+        c = mix(vec3(0.62,0.26,0.02), c, smoothstep(0.02,0.32,vUv.y));
+        c *= vLight;
+        c += vec3(0.13,0.070,0.010)*vBud*smoothstep(0.25,0.95,vUv.y);
+        gl_FragColor = vec4(grade(mix(c, vAir, vFog)), 1.0);
       }`,
   });
 
@@ -117,29 +133,22 @@ function buildStems() {
 
   const material = new THREE.ShaderMaterial({
     side: THREE.DoubleSide,
-    uniforms: {
-      uTime: { value: 0 }, uCam: { value: new THREE.Vector3() },
-      uHaze: { value: HAZE }, uFog: { value: FOG }, uLight: { value: LIGHT },
-    },
-    vertexShader: `
+    uniforms: airUniforms({ uCam: { value: new THREE.Vector3() } }),
+    vertexShader: GLSL_AIR + GLSL_APPEAR + `
       attribute vec3 aBase; attribute float aSeed;
-      uniform float uTime; uniform vec3 uCam; uniform vec2 uFog;
-      varying float vFog; varying float vT;
+      uniform vec3 uCam;
+      varying vec3 vCol;
       void main(){
         vec3 p = vec3(position.x*0.028, position.y, 0.0);
         float sway = sin(uTime*1.5 + aBase.x*0.2 + aBase.z*0.15)*0.035;
         p.x += sway*pow(position.y/0.72,2.0);
-        vec3 w = aBase + p;
-        vT = position.y;
-        vFog = smoothstep(uFog.x, uFog.y, length(w.xz - uCam.xz));
+        vec3 w = aBase + p*appear(aBase, uCam);
+        vec3 c = mix(vec3(0.022,0.070,0.014), vec3(0.090,0.180,0.030), position.y);
+        c *= softLight()*mix(0.6, 1.1, shadowTap(aBase + uKey*0.3));
+        vCol = grade(mix(c, airColour(w - cameraPosition), airAmount(w)));
         gl_Position = projectionMatrix * viewMatrix * vec4(w,1.0);
       }`,
-    fragmentShader: `
-      uniform vec3 uHaze,uLight; varying float vFog; varying float vT;
-      void main(){
-        vec3 c = mix(vec3(0.16,0.30,0.12), vec3(0.34,0.48,0.18), vT);
-        gl_FragColor = vec4(mix(c * uLight, uHaze, vFog), 1.0);
-      }`,
+    fragmentShader: 'varying vec3 vCol; void main(){ gl_FragColor = vec4(vCol, 1.0); }',
   });
 
   const mesh = new THREE.Mesh(geometry, material);
@@ -154,7 +163,7 @@ export function createFlowers(scene, meadow, home) {
 
   let flowers = [];            // {id,x,y,z,hue,bloom,target,seed,awarded}
   const bloomState = {};       // id -> true (an opened flower stays open)
-  let lastCellI = 1e9, lastCellJ = 1e9;
+  let lastCellI = 1e9, lastCellJ = 1e9, moved = true;
 
   function rebuild(px, pz) {
     const keep = new Map(flowers.map(f => [f.id, f]));
@@ -198,9 +207,11 @@ export function createFlowers(scene, meadow, home) {
     if (ci !== lastCellI || cj !== lastCellJ) {
       lastCellI = ci; lastCellJ = cj;
       rebuild(playerPos.x, playerPos.z);
+      moved = true;
     }
 
     const opened = [];
+    let blooming = moved;
     for (let i = 0; i < flowers.length; i++) {
       const f = flowers[i];
       if (f.target < 1) {
@@ -212,6 +223,7 @@ export function createFlowers(scene, meadow, home) {
         }
       }
       if (f.bloom < f.target) {
+        blooming = true;
         f.bloom = Math.min(1, f.bloom + dt * 1.5);
         if (f.bloom >= 1 && !f.awarded) {
           f.awarded = true;
@@ -219,21 +231,16 @@ export function createFlowers(scene, meadow, home) {
         }
       }
     }
-    writeBuffers();
+    // Most frames nothing here changes, and then there is nothing to upload.
+    if (blooming) writeBuffers();
+    moved = false;
     return opened;
   }
 
-  function setUniforms(camPos, elapsed) {
+  function setUniforms(camPos) {
     heads.material.uniforms.uCam.value.copy(camPos);
-    heads.material.uniforms.uTime.value = elapsed;
     stems.material.uniforms.uCam.value.copy(camPos);
-    stems.material.uniforms.uTime.value = elapsed;
   }
 
-  function setTime(elapsed) {
-    heads.material.uniforms.uTime.value = elapsed;
-    stems.material.uniforms.uTime.value = elapsed;
-  }
-
-  return { update, setUniforms, setTime, rebuild };
+  return { update, setUniforms, rebuild };
 }
