@@ -22,7 +22,7 @@ function pressed(gamepad, i) {
 }
 
 export function readXRInput(session) {
-  const out = { turn: 0, thrust: 0, boost: 0 };
+  const out = { turn: 0, thrust: 0, boost: 0, time: false, weather: false };
   if (!session) return out;
 
   let turnRight = 0, turnOther = 0, thrustLeft = 0, thrustOther = 0;
@@ -42,6 +42,10 @@ export function readXRInput(session) {
 
     // trigger or grip, either hand
     if (pressed(gp, 0) || pressed(gp, 1)) out.boost = 1;
+
+    // A or X, B or Y
+    if (pressed(gp, 4)) out.time = true;
+    if (pressed(gp, 5)) out.weather = true;
   }
 
   out.turn = turnRight !== 0 ? turnRight : turnOther;

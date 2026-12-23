@@ -5,7 +5,8 @@ export function createHud() {
   const hud = document.getElementById('hud');
   const petalsEl = document.getElementById('petals');
   const gustEl = document.getElementById('gust');
-  let lastGust = -1;
+  const sayEl = document.getElementById('say');
+  let lastGust = -1, quiet = 0;
 
   return {
     show() {
@@ -20,6 +21,14 @@ export function createHud() {
         lastGust = gi;
         gustEl.textContent = GUSTS[gi];
       }
+    },
+    // a line that comes up and goes away again
+    say(text) {
+      if (!veil.classList.contains('gone')) return;
+      sayEl.textContent = text;
+      sayEl.classList.add('on');
+      clearTimeout(quiet);
+      quiet = setTimeout(() => sayEl.classList.remove('on'), 2600);
     },
     note(html) {
       veil.insertAdjacentHTML('beforeend', '<p class="sub">' + html + '</p>');

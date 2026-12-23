@@ -3,12 +3,10 @@ import * as THREE from 'three';
 export const DEG = Math.PI / 180;
 
 /* --------------------------------- world -------------------------------- */
-export const VIEW = 110.0;          // fog / patch reach in clear weather
 // How far real blades are worth drawing. Past this the hillside is grass the
 // way a hillside is grass from a distance — a shaded, moving surface, painted
 // by terrain.js — so the radius buys density near you rather than reach.
-export const GRASS_R = 44.0;
-export const GRASS_MAX = 52000;     // blades on a desktop GPU
+export const GRASS_R = 90.0;
 
 // The prevailing wind. The blades lean along it and the gust bands on the far
 // hills run the same way, so near grass and far grass agree about the weather.
@@ -27,10 +25,12 @@ export const CARRY_MAX = 90;        // petals drawn swirling around you
 // move and never need storing.
 export const TREE_CELL = 15.0;
 export const TREE_RING = 7;
-export const TREE_MAX = 150;
+export const TREE_MAX = 150;         // drawn in full
+export const FAR_TREES = 1400;       // and simply, beyond those
+export const FAR_REACH = 420;        // metres
 export const ROCK_CELL = 19.0;
-export const ROCK_RING = 5;
-export const ROCK_MAX = 110;
+export const ROCK_RING = 13;
+export const ROCK_MAX = 260;
 
 /* -------------------------------- flight -------------------------------- */
 export const PET_FULL = 70;         // petals needed for a full gale
@@ -52,30 +52,8 @@ export const BOUND_HAUL = 0.7;      // extra m/s of inward wind per m outside
 // outright, or a wind that holds its nose out and refuses to turn escapes.
 export const BOUND_HAUL_MAX = 40.0;
 
-/* ------------------------------ live light ------------------------------ */
-// These are the *current* conditions, not constants. Every material is handed
-// these very objects as its uniform values, so daylight.js and weather.js can
-// move the sun or thicken the air by writing to one place and have the whole
-// world follow — no per-material plumbing, nothing to forget to update.
-export const SUN     = new THREE.Vector3(0.45, 0.72, 0.52).normalize();
-export const SUN_COL = new THREE.Color(0xfff0d2);
-export const LIGHT   = new THREE.Color(0xffffff);   // multiplies everything lit
-export const HAZE    = new THREE.Color(0xd6e7dc);   // what distance dissolves into
-export const SKY_TOP = new THREE.Color(0x5aa4d6);
-export const SKY_LOW = new THREE.Color(0xdcecdf);
-export const FOG     = new THREE.Vector2(VIEW * 0.35, VIEW * 0.95);   // near, far
-
 /* -------------------------------- palette ------------------------------- */
-// The haze each landscape gives the air in daylight; daylight.js tints these
-// for the hour. The air over a desert is not the air over ice, and you can see
-// the next region coming.
-export const LAND_HAZE = [
-  new THREE.Color(0xd6e7dc),   // meadow
-  new THREE.Color(0xe8d8b0),   // dune
-  new THREE.Color(0xdfe9f4),   // tundra
-];
-
-// The same three on the minimap, matching what the maps fill them with, so the
+// The three landscapes on the minimap, matching what the maps fill them with, so the
 // map you fly with looks like the file you drew. Water gets its own.
 export const LAND_MAP = ['#b9d3a4', '#e7d3a4', '#dfe9f4'];
 export const WATER_MAP = '#7fa9c4';
@@ -86,12 +64,17 @@ export function gustIndex(force) { return Math.min(4, Math.floor(force * 4.999))
 /* ------------------------------- quality -------------------------------- */
 // Quest 2 renders every blade twice. These are the knobs that actually decide
 // whether you hold 72 Hz, which matters more for comfort than anything else.
+//
+// Everything but foveation and scale is a share of what the desktop draws.
 export const QUALITY = {
-  low:    { grass: 12000, foveation: 1.0,  scale: 0.8, drops: 1200, props: 0.55 },
-  medium: { grass: 22000, foveation: 0.75, scale: 1.0, drops: 2600, props: 1.0 },
-  high:   { grass: 34000, foveation: 0.4,  scale: 1.1, drops: 4200, props: 1.0 },
+  low:     { grass: 0.30, foveation: 1.0,  scale: 0.8, drops: 0.30, props: 0.55, far: 0.35, motes: 0.4 },
+  medium:  { grass: 0.50, foveation: 0.75, scale: 1.0, drops: 0.55, props: 0.80, far: 0.60, motes: 0.7 },
+  high:    { grass: 0.75, foveation: 0.4,  scale: 1.1, drops: 0.85, props: 1.0,  far: 1.0,  motes: 1.0 },
 };
+export const DESKTOP = { grass: 1.0, drops: 1.0, props: 1.0, far: 1.0, motes: 1.0 };
 export const DROPS_MAX = 5000;      // rain / snow instances allocated
+export const SPLASH_MAX = 500;
+export const SHADOW_SIZE = 1536;
 
 /* ------------------------------- steering ------------------------------- */
 export const DEFAULT_SETTINGS = {

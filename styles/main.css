@@ -10,10 +10,9 @@ html,body{margin:0;height:100%;overflow:hidden;background:#cfe3ea;
   -webkit-user-select:none;user-select:none;touch-action:none;overscroll-behavior:none}
 canvas{display:block;position:fixed;inset:0}
 
-#veil{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;
+#veil{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:safe center;
   align-items:center;text-align:center;padding:6vh 8vw;gap:1.8rem;overflow-y:auto;
-  background:radial-gradient(120% 90% at 50% 30%, rgba(240,247,241,.62), rgba(196,222,214,.9));
-  backdrop-filter:blur(3px);transition:opacity .9s ease;z-index:10}
+  background:radial-gradient(95% 80% at 50% 42%, rgba(240,247,241,.80), rgba(226,238,231,.42));transition:opacity .9s ease;z-index:10}
 #veil.gone{opacity:0;pointer-events:none}
 h1{margin:0;font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
   font-weight:400;font-size:clamp(2.6rem,9vw,5rem);letter-spacing:.22em;
@@ -60,6 +59,11 @@ button[hidden]{display:none}
   font-size:.68rem;letter-spacing:.24em;text-transform:uppercase;color:#fbfdfa;
   text-shadow:0 1px 6px rgba(30,50,40,.5);opacity:0;transition:opacity .6s;z-index:5;pointer-events:none}
 #gust.on{opacity:.75}
+#say{position:fixed;left:50%;top:max(3.2rem,calc(env(safe-area-inset-top) + 2rem));transform:translateX(-50%);
+  font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;font-size:1.05rem;letter-spacing:.06em;
+  color:#fbfdfa;text-shadow:0 1px 8px rgba(20,34,28,.65);opacity:0;transition:opacity .9s;z-index:5;
+  pointer-events:none;white-space:nowrap}
+#say.on{opacity:.95}
 /* the debug minimap — M, or ?map=1 */
 #minimap{position:fixed;top:max(1rem,env(safe-area-inset-top));left:1rem;z-index:6;
   padding:.5rem;border-radius:.7rem;pointer-events:none;

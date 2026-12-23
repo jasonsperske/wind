@@ -9,7 +9,7 @@
   strong { display: block; font-size: 14px; margin-bottom: 4px; }
 </style>
 <script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
-<aside><strong>THE WIND · MEADOW STUDY</strong><span id="stats">Preparing scene…</span></aside>
+<aside><strong>THE WIND · VISUAL REVIEW</strong><span id="stats">Preparing scene…</span></aside>
 <script type="module">
 import * as THREE from 'three';
 import { createGame } from '/src/game.js';
@@ -56,12 +56,12 @@ game.update(0);
 game.idle(8);
 const quality = QUALITY[query.get('quality')];
 if (quality) {
-  for (const mesh of scene.children) {
-    if (mesh.geometry?.attributes.aTile) mesh.geometry.instanceCount = quality.grass;
-  }
+  game.grass.setDensity(quality.grass);
+  game.props.setBudget(quality.props, quality.far);
+  game.update(0);
 }
 renderer.render(scene, camera);
 const errors = renderer.info.programs.filter(p => p.diagnostics && !p.diagnostics.runnable).length;
-document.getElementById('stats').textContent = `${query.get('time') || 'day'} · fixed camera / seed / wind · ${renderer.info.render.calls} draws · ${renderer.info.render.triangles.toLocaleString()} triangles · ${errors} shader errors`;
+document.getElementById('stats').textContent = `${game.daylight.describe()} · fixed camera / seed / wind · ${renderer.info.render.calls} draws · ${renderer.info.render.triangles.toLocaleString()} triangles · ${errors} shader errors`;
 </script>
 </html>

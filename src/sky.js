@@ -1,149 +1,146 @@
 import * as THREE from 'three';
-import { SKY_TOP, SKY_LOW, SUN, SUN_COL, HAZE, LIGHT } from './config.js';
+import { GLSL_AIR, GLSL_CLOUDS, GLSL_DITHER, skyUniforms } from './air.js';
 
-// A single dome holds the atmosphere, drifting clouds, stars and distant
-// alpine ranges. No extra draw calls or screen-space effects in stereo.
+// One dome holds everything out of reach: the gradient, clouds, sun, moon,
+// stars, aurora, rainbow, and three mountain ranges.
 //
-// The stars are procedural rather than geometry — a hash per cell of a grid laid
-// over the view direction, with the star placed somewhere inside its own cell so
-// the field does not look like a lattice. That costs one extra fragment
-// function and no draw call, no buffer, and nothing to keep in sync as you fly.
+// It is drawn last, pinned to the far plane, so the depth test throws away every
+// pixel the ground, trees and grass already covered before any of this is
+// computed. Skimming the grass that is more than half the screen.
 
-export function createSky(conditions) {
-  const uniforms = {
-    uTop: { value: SKY_TOP }, uLow: { value: SKY_LOW },
-    uSun: { value: SUN }, uSunCol: { value: SUN_COL }, uHaze: { value: HAZE },
-    // x = how strongly the stars come out, y = whether there is a moon,
-    // z = how tight the glow around the sun or moon is, w = time
-    uSky: { value: new THREE.Vector4(0, 0, 22, 0) },
-    // and how bright that glow is at all — nothing is in the sky on a new moon
-    uGlow: { value: 0.45 },
-    uLight: { value: LIGHT },
-    uVisibility: { value: conditions.view },
-    uCloud: { value: 0.16 + conditions.damp * 1.2 },
-  };
+export function createSky() {
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    uniforms: skyUniforms(),
+    vertexShader: `
+      varying vec3 vD;
+      void main(){
+        vD = position;
+        vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_Position = vec4(p.xy, p.w*0.999999, p.w);
+      }`,
+    fragmentShader: GLSL_AIR + GLSL_CLOUDS + GLSL_DITHER + `
+      varying vec3 vD;
 
-  const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(600, 24, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide, depthWrite: false, fog: false,
-      uniforms,
-      vertexShader: `
-        varying vec3 vD;
-        void main(){
-          vD = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
-        }`,
-      fragmentShader: `
-        uniform vec3 uTop,uLow,uSun,uSunCol,uHaze; uniform vec4 uSky; uniform float uGlow;
-        uniform vec3 uLight; uniform float uVisibility, uCloud;
-        varying vec3 vD;
-
-        float hash31(vec3 p){
-          return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+      float hash31(vec3 p){
+        p = fract(p*0.1031); p += dot(p, p.zyx + 31.32);
+        return fract((p.x + p.y)*p.z);
+      }
+      // One star per cell of a grid over the direction, somewhere inside its own
+      // cell, most cells empty.
+      vec3 stars(vec3 d){
+        vec3 p = d*150.0, g = floor(p), f = fract(p);
+        float h = hash31(g);
+        // the milky way: a band of dust, and many more small stars in it
+        float lane = dot(d, normalize(vec3(0.62, 0.42, -0.66)));
+        float dust = exp(-lane*lane*16.0)
+                   * (0.35 + texture2D(uNoise, d.xz*0.55 + d.y*0.3).r*1.1);
+        vec3 c = vec3(0.040, 0.046, 0.070)*dust*dust;
+        if (h > 0.985 - dust*0.018) {
+          vec3 o = vec3(hash31(g + 1.7), hash31(g + 3.3), hash31(g + 5.9))*0.6 + 0.2;
+          float size = hash31(g + 9.1); size *= size; size *= size;
+          float m = smoothstep(0.13 + size*0.12, 0.0, length(f - o));
+          float twinkle = 0.75 + 0.25*sin(uTime*2.1 + h*900.0);
+          c += mix(vec3(0.72,0.82,1.0), vec3(1.0,0.86,0.70), hash31(g + 2.2))
+             * m * (0.35 + size*3.2) * twinkle;
         }
+        return c;
+      }
+      vec3 aurora(vec3 d){
+        vec2 p = d.xz/(d.y + 0.35);
+        float bend = texture2D(uNoise, p*0.05 + uTime*0.0011).b;
+        float fold = texture2D(uNoise, vec2(p.x*0.07 + bend*0.35, p.y*0.045 - uTime*0.0016)).b;
+        float curtain = smoothstep(0.13, 0.0, abs(fold - 0.5));
+        float rays = 0.55 + 0.9*texture2D(uNoise, vec2(p.x*0.8 + bend*2.0, p.y*0.10 + uTime*0.006)).r;
+        vec3 c = mix(vec3(0.05,0.62,0.30), vec3(0.34,0.12,0.56), smoothstep(0.22, 0.75, d.y));
+        return c * curtain*curtain * rays * smoothstep(0.05, 0.25, d.y) * 0.55;
+      }
 
-        // One star per cell of a coarse grid over the direction, placed at a
-        // random point inside its cell, most cells empty.
-        float stars(vec3 d, float t){
-          vec3 p = d * 190.0;
-          vec3 g = floor(p), f = fract(p);
-          float h = hash31(g);
-          if (h < 0.9815) return 0.0;
-          vec3 c = vec3(hash31(g + 1.7), hash31(g + 3.3), hash31(g + 5.9));
-          float m = smoothstep(0.17, 0.0, length(f - c));
-          float bright = 0.30 + 0.70 * hash31(g + 9.1);
-          float twinkle = 0.72 + 0.28 * sin(t * 1.7 + h * 90.0);
-          return m * bright * twinkle;
-        }
+      void main(){
+        vec3 d = normalize(vD);
+        vec3 c = skyBase(d);
+        float mu = dot(d, uSun);
 
-        float noise2(vec2 p){
-          vec2 i = floor(p), f = fract(p);
-          f = f*f*(3.0-2.0*f);
-          return mix(mix(hash31(vec3(i,0.0)),hash31(vec3(i+vec2(1,0),0.0)),f.x),
-                     mix(hash31(vec3(i+vec2(0,1),0.0)),hash31(vec3(i+vec2(1,1),0.0)),f.x),f.y);
-        }
-        float cloudNoise(vec2 p){
-          return noise2(p)*0.57 + noise2(p*2.03+17.0)*0.28 + noise2(p*4.11+31.0)*0.15;
-        }
-        // Periodic angular ridges close seamlessly behind the viewer. These
-        // are distant scenery, beyond the playable field, with no new draws.
-        float ridge(float a, float seed){
-          return 0.075 + pow(1.0-abs(sin(a*3.0+seed)),1.35)*0.17
-            + abs(sin(a*11.0+seed*2.0))*0.060
-            + abs(sin(a*23.0+seed))*0.023;
-        }
-        void main(){
-          vec3 d = normalize(vD);
-          float t = clamp(vD.y*1.25+0.06, 0.0, 1.0);
-          vec3 c = mix(uLow, uTop, pow(t,0.72));
+        // Which range is in the way, if any. Worked out first, because then
+        // there is no need to look for stars behind a mountain.
+        vec3 h = rangeHeights(d);
+        float aa = max(fwidth(d.y), 0.0008);
+        vec3 hit = smoothstep(h + aa, h - aa, vec3(d.y));
+        float solid = max(hit.x, max(hit.y, hit.z));
 
-          float sd = dot(d, uSun);
+        if (solid < 0.999) {
+          if (uStars.x > 0.004) c += stars(d) * uStars.x * smoothstep(0.0, 0.22, d.y);
+          if (uStars.y > 0.004) c += aurora(d) * uStars.y;
 
-          // stars first, so the moon and the horizon haze sit over them
-          if (uSky.x > 0.001) {
-            float up = smoothstep(-0.04, 0.30, vD.y);
-            c += vec3(0.86,0.90,1.0) * stars(normalize(vD), uSky.w) * uSky.x * up;
+          if (uMoon.w > 0.004) {
+            float md = dot(d, uMoon.xyz);
+            float disc = smoothstep(0.99958, 0.99968, md);
+            vec2 face = vec2(dot(d, normalize(vec3(uMoon.z, 0.0, -uMoon.x))), d.y - uMoon.y);
+            float maria = smoothstep(0.35, 0.75, texture2D(uNoise, face*5.0 + 0.37).r);
+            float halo = pow(max(md, 0.0), 900.0)*0.30 + pow(max(md, 0.0), 40.0)*0.030;
+            c += vec3(0.62,0.74,1.0)*halo*uMoon.w;
+            c = mix(c, vec3(1.5,1.46,1.34)*(1.0 - maria*0.45), disc*uMoon.w);
           }
+          float sunDisc = smoothstep(0.99974, 0.99990, mu);
+          c += (uKeyCol*7.0 + uGlow*3.0) * sunDisc * uStars.w;
 
-          // the moon: a disc, and a halo that survives thin cloud
-          if (uSky.y > 0.001) {
-            float disc = smoothstep(0.99930, 0.99955, sd);
-            float halo = pow(max(sd, 0.0), 900.0);
-            c = mix(c, vec3(0.96,0.97,1.0), disc * uSky.y);
-            c += uSunCol * halo * 0.5 * uSky.y;
+          vec4 k = clouds(d);
+          c = mix(c, k.rgb, k.a*0.94);
+
+          if (uStars.z > 0.004) {
+            // 42 degrees out from the point opposite the sun, red outermost;
+            // a fainter one at 51 the other way about
+            float a = degrees(acos(clamp(-mu, -1.0, 1.0)));
+            float b1 = (a - 40.4)/2.6, b2 = (53.5 - a)/3.6;
+            vec3 bow = max(1.0 - 9.0*pow(vec3(b1) - vec3(0.80,0.50,0.22), vec3(2.0)), 0.0)
+                     + max(1.0 - 9.0*pow(vec3(b2) - vec3(0.80,0.50,0.22), vec3(2.0)), 0.0)*0.28;
+            c += bow * uStars.z * 0.30 * (uKeyCol*0.2 + 0.25) * smoothstep(0.0, 0.10, d.y);
+            c *= 1.0 + 0.06*uStars.z*(1.0 - smoothstep(39.0, 41.0, a));
           }
+        }
 
-          c += uSunCol * pow(max(sd, 0.0), uSky.z) * uGlow;
-          if (uSky.x < 0.5) {
-            float sunDisc = smoothstep(0.99988,0.99996,sd);
-            c += uSunCol*(sunDisc*1.4+pow(max(sd,0.0),180.0)*0.14)*uVisibility;
-          }
+        if (solid > 0.001) {
+          // the nearest range that covers this pixel, and how near it is
+          float l = hit.z > 0.5 ? 2.0 : hit.y > 0.5 ? 1.0 : 0.0;
+          float top = l > 1.5 ? h.z : l > 0.5 ? h.y : h.x;
+          float az = atan(d.z, d.x);
+          // Relief from the difference between the rock here and the rock a
+          // little toward the light, which is all a hillside is from this far.
+          // A whole number of tiles goes round the circle, and the mip level is
+          // given, because the bearing jumps where the circle closes.
+          float turn = az*0.15915494;
+          vec2 p = vec2(turn*9.0 + l*0.37, d.y*0.95 + l*0.21);
+          vec2 q = vec2(turn*26.0 + d.y*1.3, d.y*3.2 + l*0.4);
+          float side = clamp((uKey.z*d.x - uKey.x*d.z)*2.5, -1.0, 1.0);
+          float r = texture2DLodEXT(uNoise, p, 0.5).r + texture2DLodEXT(uNoise, q, 1.0).g*0.30;
+          float r2 = texture2DLodEXT(uNoise, p + vec2(0.017*side, 0.007), 0.5).r
+                   + texture2DLodEXT(uNoise, q + vec2(0.022*side, 0.012), 1.0).g*0.30;
+          float face = clamp(0.46 + (r - r2)*4.2, 0.0, 1.0);
+          vec3 rock = mix(vec3(0.075,0.085,0.10), vec3(0.15,0.145,0.14), r*0.7);
+          rock = mix(rock, vec3(0.050,0.082,0.040), l > 1.5 ? 0.85 : 0.0);
+          // snow holds on the high shoulders and slides off the steep dark faces
+          float line = mix(0.085, 0.030, uGround.y) + (r - 0.7)*0.06;
+          float snow = smoothstep(line, line + 0.05, d.y)*smoothstep(0.24, 0.52, face + 0.12);
+          rock = mix(rock, vec3(0.70,0.76,0.84), snow*(l > 1.5 ? uGround.y : 1.0));
+          vec3 m = rock*(uKeyCol*face*face*1.15 + uAmbSky*0.9);
+          // the air in front of them: more for the far ones, more at their feet,
+          // and all of it when the weather has closed in
+          float feet = exp(-max(d.y, 0.0)*(20.0 - l*4.0));
+          float air = mix(0.70 - l*0.15, 1.0, feet);
+          air = mix(air, 1.0, clamp(uHaze.x*150.0 - 0.23, 0.0, 1.0));
+          m = mix(m, airColour(d), air);
+          c = mix(c, m, solid);
+        }
+        // Thick weather is overhead as well as in front of you.
+        float close = clamp(uHaze.x*130.0 - 0.21, 0.0, 1.0);
+        c = mix(c, airColour(d), close*exp(-max(d.y, 0.0)*mix(9.0, 0.7, close)));
+        gl_FragColor = vec4(dither(grade(c)), 1.0);
+      }`,
+  });
+  material.extensions.derivatives = true;
 
-          // Broad, slow cloud banks and feathered high cloud. Fade the
-          // projection before the horizon; no rapidly shrinking cloud pixels.
-          vec2 cp = d.xz / max(d.y + 0.18, 0.12);
-          cp = cp*2.6 + vec2(uSky.w*0.007, uSky.w*0.003);
-          float density = cloudNoise(cp);
-          float cloud = smoothstep(0.58-uCloud*0.22,0.79-uCloud*0.18,density);
-          cloud *= smoothstep(0.015,0.16,d.y);
-          vec3 cloudCol = mix(uLow*0.78,uLow*0.65+uSunCol*uLight*0.48,
-                              smoothstep(0.42,0.75,density));
-          cloudCol = mix(cloudCol, uSunCol*uLight, pow(max(sd,0.0),12.0)*0.24);
-          c = mix(c,cloudCol,cloud*0.88);
-
-          float band = 1.0 - smoothstep(0.0, 0.30, abs(d.y - 0.03));
-          c = mix(c, uHaze, band * 0.42);
-          // Three overlapping alpine ranges, lit facets and irregular snow
-          // lines. Weather hides the ranges together with the playable world.
-          float az = atan(d.z,d.x);
-          for (int layer=0; layer<3; layer++) {
-            float l = float(layer);
-            float peak = ridge(az,1.7+l*2.4)*(1.0-l*0.20)-l*0.025;
-            float slope = (ridge(az+0.008,1.7+l*2.4)-ridge(az-0.008,1.7+l*2.4))/0.016;
-            float facet = clamp(0.5+slope*0.25*(uSun.x*cos(az)+uSun.z*sin(az)),0.0,1.0);
-            vec3 rock = mix(vec3(0.19,0.25,0.30),vec3(0.40,0.43,0.44),facet);
-            float snowline = peak*0.68 + sin(az*37.0+l)*0.012;
-            float snow = smoothstep(snowline,snowline+0.025,d.y);
-            snow *= smoothstep(0.10,0.20,peak);
-            rock = mix(rock,vec3(0.79,0.85,0.88)*(0.72+facet*0.28),snow);
-            vec3 mountain = mix(rock*uLight,uHaze,0.72-l*0.13);
-            mountain = mix(mountain,uHaze,1.0-smoothstep(-0.03,0.13,d.y));
-            float edge = 1.0-smoothstep(peak-0.0015,peak+0.0015,d.y);
-            c = mix(c,mountain,edge*smoothstep(0.28,0.9,uVisibility));
-          }
-          gl_FragColor = vec4(c,1.0);
-        }`,
-    })
-  );
-  sky.frustumCulled = false;
-
-  return {
-    mesh: sky,
-    // stars 0..1, moon 0..1, glow exponent and amplitude, elapsed seconds
-    set(stars, moon, glow, glowAmt, time) {
-      uniforms.uSky.value.set(stars, moon, glow, time);
-      uniforms.uGlow.value = glowAmt;
-    },
-  };
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(10, 24, 16), material);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 100;
+  return { mesh, material };
 }

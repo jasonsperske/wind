@@ -1,7 +1,18 @@
 import * as THREE from 'three';
 import { GLSL_HSV } from './field.js';
-import { LIGHT, FLYMAX, CARRY_MAX } from './config.js';
+import { GLSL_AIR, airUniforms } from './air.js';
+import { FLYMAX, CARRY_MAX } from './config.js';
 import { petalGeometry } from './flowers.js';
+
+// They are the warmest thing on the screen, so in poor light they fade less than
+// the world does.
+const GLSL_LIT = `
+vec3 petalLit(vec3 hue, float along){
+  vec3 c = pow(mix(hue, vec3(1.0), 0.24), vec3(2.0))*(0.68 + 0.32*along);
+  vec3 l = softLight() + uKeyCol*0.25;
+  return c*(l + 0.32*(1.0 - smoothstep(0.1, 0.9, l.g)));
+}
+`;
 
 /* ----------------------- petals in flight toward you ---------------------- */
 export function createFlyingPetals(scene) {
@@ -22,8 +33,8 @@ export function createFlyingPetals(scene) {
 
   const material = new THREE.ShaderMaterial({
     side: THREE.DoubleSide, transparent: true,
-    uniforms: { uLight: { value: LIGHT } },
-    vertexShader: GLSL_HSV + `
+    uniforms: airUniforms(),
+    vertexShader: GLSL_AIR + GLSL_HSV + GLSL_LIT + `
       attribute vec3 aPos; attribute float aRot, aHue;
       varying vec3 vCol;
       void main(){
@@ -33,12 +44,10 @@ export function createFlyingPetals(scene) {
         vec2 q = vec2(position.x*0.13, (position.y-0.5)*0.20);
         q = vec2(q.x*c - q.y*s, q.x*s + q.y*c);
         vec3 w = aPos + R*q.x + U*q.y + cross(R,U)*position.z*0.20;
-        vCol = mix(hue2rgb(aHue), vec3(1.0), 0.35)*(0.78+0.22*uv.y);
+        vCol = grade(petalLit(hue2rgb(aHue), uv.y));
         gl_Position = projectionMatrix * viewMatrix * vec4(w,1.0);
       }`,
-    fragmentShader: `
-      uniform vec3 uLight; varying vec3 vCol;
-      void main(){ gl_FragColor = vec4(vCol * uLight, 0.96); }`,
+    fragmentShader: 'varying vec3 vCol; void main(){ gl_FragColor = vec4(vCol, 0.96); }',
   });
 
   const mesh = new THREE.Mesh(geometry, material);
@@ -105,14 +114,13 @@ export function createCarriedPetals(scene) {
 
   const material = new THREE.ShaderMaterial({
     side: THREE.DoubleSide, transparent: true, depthWrite: false,
-    uniforms: {
-      uTime: { value: 0 }, uCam: { value: new THREE.Vector3() },
+    uniforms: airUniforms({
+      uCam: { value: new THREE.Vector3() },
       uCount: { value: 0 }, uFwd: { value: new THREE.Vector3(0, 0, -1) }, uSpeed: { value: 0 },
-      uLight: { value: LIGHT },
-    },
-    vertexShader: GLSL_HSV + `
+    }),
+    vertexShader: GLSL_AIR + GLSL_HSV + GLSL_LIT + `
       attribute float aIdx;
-      uniform float uTime, uCount, uSpeed; uniform vec3 uCam, uFwd;
+      uniform float uCount, uSpeed; uniform vec3 uCam, uFwd;
       varying vec3 vCol; varying float vHide;
       void main(){
         vHide = step(uCount, aIdx);
@@ -130,12 +138,12 @@ export function createCarriedPetals(scene) {
         vec2 q = vec2(position.x*0.10, (position.y-0.5)*0.16);
         q = vec2(q.x*c - q.y*s, q.x*s + q.y*c);
         vec3 w = pos + R*q.x + U*q.y + cross(R,U)*position.z*0.16;
-        vCol = mix(hue2rgb(0.92 + f*0.22), vec3(1.0), 0.32)*(0.78+0.22*uv.y);
+        vCol = grade(petalLit(hue2rgb(0.92 + f*0.22), uv.y));
         gl_Position = projectionMatrix * viewMatrix * vec4(w,1.0);
       }`,
     fragmentShader: `
-      uniform vec3 uLight; varying vec3 vCol; varying float vHide;
-      void main(){ if (vHide > 0.5) discard; gl_FragColor = vec4(vCol * uLight, 0.92); }`,
+      varying vec3 vCol; varying float vHide;
+      void main(){ if (vHide > 0.5) discard; gl_FragColor = vec4(vCol, 0.92); }`,
   });
 
   const mesh = new THREE.Mesh(geometry, material);
@@ -145,7 +153,6 @@ export function createCarriedPetals(scene) {
   function update(camPos, fwd, elapsed, speed, petals) {
     const n = Math.min(petals, CARRY_MAX);
     material.uniforms.uCam.value.copy(camPos);
-    material.uniforms.uTime.value = elapsed;
     material.uniforms.uSpeed.value = speed;
     material.uniforms.uCount.value = n;
     material.uniforms.uFwd.value.copy(fwd).setY(0).normalize();

@@ -4,7 +4,9 @@ You are a gust crossing a meadow, and the dunes and tundra beyond it. Skim low. 
 the grass parts around a closed bud, hold over it until it opens — the petals it gives
 you make you stronger, and a stronger wind can climb.
 
-![A gale skimming low over the meadow, carrying ninety petals](docs/screenshot.jpg)
+![The lake at dusk](docs/screenshot.jpg)
+
+![Dawn mist, a golden wood, moonlight and fireflies, a downpour, a sun shower, the aurora over the tundra](docs/atmosphere.jpg)
 
 The worlds are drawn in SVG. [`world/world.svg`](world/world.svg) opens in a browser
 or in Inkscape as a map, and it *is* the map — regions, lakes, woods, the hour and the
@@ -120,7 +122,8 @@ npm run dev            # then open http://localhost:8080
 ```
 
 Drag anywhere (or move the mouse after clicking, which grabs the pointer) to steer,
-`WASD` / arrows to steer with the keyboard, `Shift` or two fingers to gust.
+`WASD` / arrows to steer with the keyboard, `Shift` or two fingers to gust,
+`T` and `R` to change the hour and the weather.
 
 ## Publish it to GitHub Pages
 
@@ -161,6 +164,8 @@ there has to change.
 | Right thumbstick, left/right | Turn |
 | Left thumbstick, forward | Gust — push harder, fly faster |
 | Trigger or grip, either hand | Gust |
+| A or X | Next hour |
+| B or Y | Next weather |
 | Look up / down | Climb or dive, within what your current force allows |
 
 You cannot climb steeply until you are carrying petals. A calm wind can barely lift
@@ -222,7 +227,8 @@ see is the surface you skim — you cannot get under it, and grass and flowers k
 out of it. A hole in a lake is an island. Shorelines stay crisp because the
 wetness mask is the one thing in the bake that is deliberately *not* blurred.
 
-Trees and rocks come off a fixed lattice thinned by `data-density`, the same
+The nearest 150 trees are drawn in full; the rest of the wood, out to 420 m, is a few
+dozen triangles a tree. Trees and rocks come off a fixed lattice thinned by `data-density`, the same
 trick the flowers use, so a tree is in the same place every time you pass it and
 none of it is stored. Woodland mixes rounded oaks, slender silver birches and layered pines. Broad
 density patches leave clearings and irregular groves; nearby trees tend to share
@@ -235,25 +241,24 @@ wind influence, not a hard collision. Map-edge wind takes priority near the boun
 
 ### Grass, near and far
 
-Blades are instanced quads, and they belong to three lattices that repeat around
-you every 24, 48 and 88 metres. The shader draws whichever copy of a blade is
-nearest the camera, so a blade has a fixed place in the world and you fly over
-it — it is not a patch dragged along underneath you. Each lattice dies at its
-own rim, and the three overlapping give a thicket underfoot thinning to open
-field by 44 m. `GRASS_MAX` is the whole budget; trimming it for a headset thins
-all three in step.
+Grass is planted in square patches nailed to the world, in three weights: full blades
+to 15 m, simpler ones to 40 m, single slivers to 90 m. Each frame `grass.js` picks the
+patches that are in front of you and have something growing in them, nearest first, and
+draws only those. Every patch of a weight is the same few hundred blades, turned and
+mirrored by a hash of where it stands, with height and colour read off the world.
 
-Past 44 m, or above about 26 m, there are no blades at all: a blade thinner than
-the pixel it lands in cannot be drawn, only flickered, and a hillside of those
-crawls when you move. The ground shades itself as grass instead — gust bands
-travelling downwind over a standing pattern of clumps, in `terrain.js`, off the
-same wind vector the blades lean along, so the two agree where they meet. Fly up
-and the field lies down into it rather than breaking into sparkle.
+A blade is lit entirely in the vertex shader. Grass is most of the pixels on the screen,
+several layers deep, so its fragment shader does nothing but write a colour.
 
-The ground mesh follows you on a whole number of its own grid squares, for the
-same reason: land the vertices anywhere else and each hill is resampled at
-slightly different points every time it moves, which from the air looks exactly
-like the whole landscape swimming.
+Past 90 m, or above about 27 m, there are no blades at all: a blade thinner than the
+pixel it lands in cannot be drawn, only flickered. The ground shades itself as grass
+instead, off the same gust texture and the same turf colours the blades read, so the two
+agree where they meet.
+
+The ground mesh is four nested rings, squares doubling from 2.5 m to 20 m, reaching
+640 m. It follows you on whole multiples of its largest square, so every vertex stays on
+the same world lattice, and toward the rim of each ring the odd vertices slide onto their
+even neighbours — no cracks between rings, nothing pops.
 
 ### The hour and the weather
 
@@ -266,17 +271,42 @@ The `<svg>` element says what the map's weather is like:
 
 | Attribute | Values |
 | --- | --- |
-| `data-time` | `day`, `dusk`, `night-full`, `night-new` — plus `sunset`, `night`, `newmoon`, `midnight` and friends |
-| `data-weather` | `clear`, `mist`, `fog`, `drizzle`, `rain`, `downpour`, `snow`, `blizzard` |
+| `data-time` | `dawn`, `morning`, `day`, `golden`, `dusk`, `twilight`, `night-full`, `night-new`, or `cycle` — plus `sunset`, `night`, `newmoon`, `midnight` and friends |
+| `data-weather` | `clear`, `cloudy`, `overcast`, `mist`, `fog`, `drizzle`, `rain`, `downpour`, `storm`, `snow`, `blizzard`, or `cycle` |
 | `data-weather-amount` | `0`–`1`, scaling that weather back toward clear |
 | `data-name` | What the title screen calls this map |
 
-Night grows a starfield and, on `night-full`, a moon; `night-new` has neither
-moon nor glow, just stars and however little light they give you. Rain and snow
-are one instanced quad recycled through a box around you, so a downpour costs a
-few thousand instances and no CPU. Fog is not drawn at all — thick air is the
-fog band closing in and the haze going grey, which is the same pair of shared
-uniforms the hour already writes to.
+`cycle` lets it run on by itself: a day takes ten minutes, and the weather wanders. In
+flight, **`T`** steps the hour and **`R`** the weather (**A**/**X** and **B**/**Y** in
+the headset). Nothing reloads — the sun crosses the sky to get there and the storm
+comes in.
+
+An hour is a real hour. It places the sun and the moon, and the colours are interpolated
+from a table of moments in `daylight.js`. A weather is a row of numbers laid over that:
+cloud, how closed the lid is, metres of visibility, ground mist, rain, snow, wet, white,
+wind. They combine, so there are things to find: rain with the sun still out has a
+rainbow opposite it, a clear night over the tundra has an aurora, a still one over the
+meadow has fireflies, and snow lies on the grass, the trees and the rocks.
+
+Lightning is one slow swell of light at a time, at least five seconds apart, and is not
+shown at all with *reduce motion* turned on.
+
+### One sky
+
+`air.js` holds the light and the atmosphere, as uniform objects that every material
+shares. Fog is not a colour there: it is the sky, looked at along the horizon toward
+whatever it is hiding, so a hill in front of the sun dissolves into its glow and there is
+no line where the ground stops. Mist lies on the ground and thins with height, so hollows
+fill and hilltops stand clear. The lake reflects the same sky function, clouds and
+mountains included.
+
+Everything is lit in linear light and tone-mapped at the end of its own shader. There is
+no post-processing pass, because a headset would have to pay for a second full-size
+buffer per eye; what you see on the desktop is what the headset draws.
+
+Shadows come from one 1536² map covering 105 m either side of you. Trees and hills do not
+move, so it is redrawn only when you have flown 12 m or the light has turned a third of a
+degree, and just read in between.
 
 ### More than one world
 
@@ -295,7 +325,7 @@ forced from the URL:
 http://localhost:8080/?map=whiteout&time=dusk&weather=fog
 ```
 
-Changing any of them reloads the page. Rebaking the field and rebuilding every
+Changing the map reloads the page. Rebaking the field and rebuilding every
 material in place would be a lot of machinery to get subtly wrong for something
 you do from a title screen; the choice is in `localStorage` by then, so the
 reload lands where you asked.
@@ -377,8 +407,8 @@ stepping into it; wetness is left crisp so a shoreline stays a shoreline.
 Baking takes 300–900 ms depending on how much outline a map has, behind the title
 screen. The textures come to well under a megabyte.
 
-Lighting works the same way, from the other end: `SUN`, `LIGHT`, `HAZE`, `FOG` and the
-sky colours in `config.js` are *the objects every material holds as its uniform value*,
+Lighting works the same way, from the other end: `AIR` in `air.js` is *the very set of
+uniform objects every material holds*,
 not constants copied into them. Moving the sun is a handful of writes rather than a
 walk over the scene graph, and there is no material that can be forgotten.
 
@@ -401,8 +431,11 @@ http://localhost:8080/?turn=snap&vignette=0&quality=low&speed=2.4
 | Headset detail | Medium | Grass density, foveation, framebuffer scale |
 
 If the frame rate dips, drop **Headset detail** to Low — holding 72 Hz does more
-for comfort than anything else here. Grass is the entire cost; the low setting
-draws 12 000 blades instead of 22 000.
+for comfort than anything else here. It thins the grass, the distant trees, the rain and
+the fireflies; low draws a bit under a third of the desktop's grass.
+
+On a flat screen there is nothing to set: if frames keep arriving late, the page lowers
+its own resolution a notch at a time until they do not.
 
 ### What "smooth turning" actually means here
 
@@ -440,9 +473,12 @@ src/
   game.js           player state and the per-frame update
   regions.js        a map's SVG -> outlines -> the baked field grid
   maps.js           world/maps.json — which worlds there are
-  daylight.js       the hours and the weathers, written into the live uniforms
-  weather.js        rain and snow, one instanced quad in a box around you
-  props.js          trees and rocks, scattered from the map
+  daylight.js       the hours and the weathers, and moving between them
+  air.js            the shared light, fog, shadow and tone-mapping shader code
+  noise.js          the two baked textures: tiling noise, and the mountain ranges
+  shadow.js         the sun's shadow map, redrawn only when it has to be
+  weather.js        rain, snow, splashes, pollen and fireflies
+  props.js          trees and rocks, scattered from the map (trees.js models them)
   boundary.js       the headwind at the edge of the world
   minimap.js        the debug map in the corner — M, or ?minimap=1
   turning.js        deadzone / curve / rate smoothing — all steering feel
